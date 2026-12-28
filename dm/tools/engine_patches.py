@@ -716,9 +716,9 @@ sword_shield_ui_and_curves = {
 }
 
 
-# Unlike the other counted tasks, send-out also writes the model's scale and
-# position. Match each constant with its stores in the constructor or Update.
-# The delay jumps to 100 on completion, so only the 180 ticks after it double.
+# Send-out and hit recoil write model transforms on each call. Match the
+# durations with their stores in the constructor and virtual Update.
+# The send-out delay jumps to 100 on completion, so only the 180 ticks after it double.
 _swsh_send_out_timing = (
     ([0xd2c02308, 0xf80c8f5f, 0xf81e035f, 0xbc1e8348, 0xf81f0348], 0xd2c03988, 'timeout (100 + 360)'),
     ([0x32000be8, 0xb900b2df, 0xf80b42c8], 0x528001c8, 'position (14 frames)'),
@@ -728,8 +728,15 @@ _swsh_send_out_timing = (
     ([0x7100791f, 0xb900c269, 0x5400010b], 0x7100f11f, 'effect lifetime (60 frames)'),
 )
 
+# Recoil stores {elapsed = 0, duration} at +0x90 on spawn and at the
+# transition from knockback to recovery. Both phases write the same offset.
+_swsh_recoil_timing = (
+    ([0xb26007e8, 0xf9004a68, 0xa9417bfd, 0xa8c24ff4], 0xd2c000c8, 'knockback (6 frames)'),
+    ([0xd2c00168, 0xf9004a68, 0x320003e8, 0x14000012], 0xd2c002c8, 'recovery (22 frames)'),
+)
 
-def _swsh_send_out(module, base, counted, constructors):
+
+def _swsh_motion_task(module, base, counted, constructors, timing, *, constructor_sites):
     # Leave the normal 30 Hz guard in place unless exactly one task matches in full.
     matches = []
     for index, (update, _) in enumerate(counted):
@@ -737,8 +744,8 @@ def _swsh_send_out(module, base, counted, constructors):
             continue
         constructor, = constructors[update]
         offsets = []
-        for slot, (pattern, _, _) in enumerate(_swsh_send_out_timing):
-            start = constructor if slot < 3 else update
+        for slot, (pattern, _, _) in enumerate(timing):
+            start = constructor if slot < constructor_sites else update
             words = module.text[start // 4:module.functions[start] // 4]
             hits = [pos for pos, word in enumerate(words) if word == pattern[0] and list(words[pos:pos + len(pattern)]) == pattern]
             if len(hits) != 1:
@@ -818,7 +825,8 @@ def _locate_sword_shield_battle_timing(module):
         'reader_bl_off': reader_bl_off,
         'task_ctor_off': tctor_stur_off,
         'counted_words': tuple(w0 for _, w0 in counted),
-        'send_out': _swsh_send_out(module, update, counted, constructors),
+        'send_out': _swsh_motion_task(module, update, counted, constructors, _swsh_send_out_timing, constructor_sites=3),
+        'recoil': _swsh_motion_task(module, update, counted, constructors, _swsh_recoil_timing, constructor_sites=1),
     }
     others = {'reader': reader, 'tick': tick, 'task_ctor': tctor}
     for i, (fn, _) in enumerate(counted):
@@ -883,26 +891,32 @@ def _sword_shield_battle_timing_stub(ctx):
         ctx.emit(nso_asm.B(ctx.here(), lsite + 4))
         ctx.put(lsite, [nso_asm.B(lsite, l_entry)], 'pass alternating 0/1 step to battle task list at 60 fps')
 
-    # 5. Run send-out every frame. Select all its durations in this same stub
-    # group so the guard cannot be removed independently of the timer changes.
-    send_out, offsets = f['send_out']
-    for offset, (pattern, replacement, reason) in zip(offsets, _swsh_send_out_timing):
-        site = ctx.base + offset
-        ctx.site(site, pattern[0].to_bytes(4, 'little').hex())
-        entry = ctx.here()
-        ctx.emit(0xf81f0ff0)                                # str x16, [sp, #-16]!
-        ctx.emit(nso_asm.ADRP(16, ctx.here(), fps_mode))
-        ctx.emit(0x39400210 | (fps_lo << 10))               # ldrb w16, [x16, #fps_lo]
-        ctx.emit(nso_asm.CBNZW(16, ctx.here(), entry + 28))
-        for instruction in (pattern[0], replacement):
-            ctx.emit(0xf84107f0)                            # ldr x16, [sp], #16
-            ctx.emit(instruction)
-            ctx.emit(nso_asm.B(ctx.here(), site + 4))
-        ctx.put(site, [nso_asm.B(site, entry)], '60 fps send-out ' + reason)
+    # 5. Only run a motion task every frame when all its durations matched.
+    full_rate = set()
+    for task, (index, offsets), timing in (
+        ('send-out', f['send_out'], _swsh_send_out_timing),
+        ('hit recoil', f['recoil'], _swsh_recoil_timing),
+    ):
+        if index is None:
+            continue
+        full_rate.add(index)
+        for offset, (pattern, replacement, reason) in zip(offsets, timing, strict=True):
+            site = ctx.base + offset
+            ctx.site(site, pattern[0].to_bytes(4, 'little').hex())
+            entry = ctx.here()
+            ctx.emit(0xf81f0ff0)                                # str x16, [sp, #-16]!
+            ctx.emit(nso_asm.ADRP(16, ctx.here(), fps_mode))
+            ctx.emit(0x39400210 | (fps_lo << 10))               # ldrb w16, [x16, #fps_lo]
+            ctx.emit(nso_asm.CBNZW(16, ctx.here(), entry + 28))
+            for instruction in (pattern[0], replacement):
+                ctx.emit(0xf84107f0)                            # ldr x16, [sp], #16
+                ctx.emit(instruction)
+                ctx.emit(nso_asm.B(ctx.here(), site + 4))
+            ctx.put(site, [nso_asm.B(site, entry)], f'60 fps {task} {reason}')
 
     # The other counted tasks run immediately on spawn and then only on non-zero steps.
     for i, w0 in enumerate(f['counted_words']):
-        if i == send_out:
+        if i in full_rate:
             continue
         fn = ctx.others[f'counted_{i}']
         ctx.site(fn, w0.to_bytes(4, 'little').hex())
@@ -936,6 +950,7 @@ sword_shield_battle_timing = {
         'task_ctor_off': 0x20,
         'counted_words': (0xd100c3ff, 0xd10183ff, 0xb9408008, 0x6db82beb, 0x6db82beb),
         'send_out': (3, (0x47960, 0x47d20, 0x47f80, 0x49a20, 0x49c54, 0x4a060)),
+        'recoil': (1, (0x46b20, 0x470ac)),
     }],
 }
 
@@ -948,8 +963,8 @@ sword_shield_timing_binding = [
     },
     {
         'what': sword_shield_battle_timing['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-        'checked': 'Sword and Shield 1.0.0 and 1.3.2 match the battle reader, task lists and five counted tasks. The six send-out timers were verified in Sword 1.3.2 single and double battles on Mac',
-        'why': 'The battle .bseq reader ticks twice per update and the three task lists always step by 1. Five tasks count calls directly. Send-out needs a call every frame for smooth motion and longer timer counts at 60 fps.',
+        'checked': 'Sword and Shield 1.0.0 and 1.3.2 match the battle reader, task lists and five counted tasks. Sword 1.3.2 on Mac also confirms the six send-out timers and both phases of hit recoil',
+        'why': 'The battle .bseq reader ticks twice per update and the three task lists always step by 1. Five tasks count calls directly. Send-out and hit recoil update model transforms on each call, so at 60 fps they need twice the calls over the same duration.',
     },
 ]
 

@@ -1439,7 +1439,7 @@ class Registry(unittest.TestCase):
         from nso_asm import ADDI, ADRP, B, BL, CBNZW, LDRX
         from nso_match import locate_stubs, resolve
 
-        def make_img(*, bad_table=False, bad_autowait=False, bad_reader=False, drop_counted=False, drop_utl=False, send_out=False):
+        def make_img(*, bad_table=False, bad_autowait=False, bad_reader=False, drop_counted=False, drop_utl=False, motion=False):
             img = bytearray(0x14000)
             te = 0xc000
             struct.pack_into('<I', img, 4, 0x20); img[0x20:0x24] = b'MOD0'
@@ -1565,7 +1565,10 @@ class Registry(unittest.TestCase):
             counted_fns = []
             for index, w0 in enumerate(counted_w0s[:4] if drop_counted else counted_w0s):
                 setup, timing = [], []
-                if send_out and index == 3:
+                if motion and index == 1:
+                    setup = [0xb26007e8, 0xf9004a68, 0xa9417bfd, 0xa8c24ff4]  # recoil, 3 ticks
+                    timing = [0xd2c00168, 0xf9004a68, 0x320003e8, 0x14000012]  # return, 11 ticks
+                if motion and index == 3:
                     setup = [
                         0xd2c02308, 0xf80c8f5f, 0xf81e035f, 0xbc1e8348, 0xf81f0348,  # timeout
                         0x32000be8, 0xb900b2df, 0xf80b42c8,                        # position
@@ -1655,15 +1658,15 @@ class Registry(unittest.TestCase):
             B(entry + 12, info['tick']), 0xd65f03c0,
         ])
 
-        # Send-out owns its curves. Only remove the entry guard when all six timers
-        # match the same constructor / virtual Update pair, even with a shared prologue.
-        img, te, info = make_img(send_out=True)
-        send_out = info['counted'][3]
-        timing = [
+        # Each task needs its own complete set of timers. A missing site in
+        # one task must leave its guard intact without disabling the other.
+        img, te, info = make_img(motion=True)
+        recoil = [(0xb26007e8, 0xd2c000c8), (0xd2c00168, 0xd2c002c8)]
+        send_out = [
             (0xd2c02308, 0xd2c03988), (0x32000be8, 0x528001c8), (0xb2600be8, 0xd2c001c8),
             (0xd2c000a8, 0xd2c00148), (0x7100111f, 0x7100251f), (0x7100791f, 0x7100f11f),
         ]
-        for broken in [None, *[original for original, _ in timing]]:
+        for broken in [None, *[original for original, _ in recoil + send_out]]:
             variant = bytearray(img)
             if broken is not None:
                 struct.pack_into('<I', variant, img.index(struct.pack('<I', broken)), 0xd503201f)
@@ -1672,11 +1675,13 @@ class Registry(unittest.TestCase):
             puts.clear()
             rule['stub'](ctx)
             sites = {offset: patch for offset, patch, _ in puts[6:]}
-            if broken is not None:
-                self.assertEqual(set(sites), set(info['counted']))
-                continue
-            self.assertNotIn(send_out, sites)
-            self.assertEqual(set(info['counted']) & sites.keys(), set(info['counted']) - {send_out})
+            guards = set(info['counted'])
+            timing = []
+            for task, timers in ((1, recoil), (3, send_out)):
+                if broken not in dict(timers):
+                    guards.remove(info['counted'][task])
+                    timing.extend(timers)
+            self.assertEqual(set(sites), guards | {img.index(struct.pack('<I', original)) for original, _ in timing})
             for original, doubled in timing:
                 offset = img.index(struct.pack('<I', original))
                 branch, = sites[offset]
