@@ -71,7 +71,11 @@ class SendOut(unittest.TestCase):
         args = fixture()
         vm.mem_write(0, bytes(args[0].image))
         rule = engine_patches.sword_shield_battle_timing
-        found = dict(rule['reviewed'][0], counted_words=(asm.NOP,) * 5, send_out=engine_patches._swsh_send_out(*args))
+        module, counted, constructors, pointers = args
+        found = dict(rule['reviewed'][0], counted_words=(asm.NOP,) * 5,
+                     send_out=engine_patches._swsh_send_out(module, counted, constructors, pointers),
+                     recoil=engine_patches._swsh_recoil(module, 0x10000, counted, constructors))
+        self.assertEqual(found['recoil'], (None, ()))
         others = {label: 0x2000 + index * 0x1000 for index, label in enumerate(rule['others'])}
         code = []
 
