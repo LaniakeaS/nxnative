@@ -800,6 +800,29 @@ class Build(BuildCase):
         h = hashlib.sha256()
         for name in ('c_b', 'f_b', 'v_b', 'v_bp'): h.update(name.encode() + b'\0'); h.update(hashlib.sha256((self.lib / f'{name}.metallib').read_bytes()).digest())
         self.assertEqual(po.library_digest(self.lib, bases, computes), h.hexdigest())
+        digests = po._library_digests(self.lib, bases, computes)
+        self.assertEqual(po.library_digest(self.lib, bases[:1], (), digests=digests), po.library_digest(self.lib, bases[:1], ()))
+
+    def test_build_hashes_libraries_once_for_keys_and_batches(self):
+        (self.lib / 'f2_b.json').write_text(json.dumps({'chain': CHAIN, 'entry': 'main0'}))
+        (self.lib / 'f2_b.metallib').write_bytes(metallib([('main0', False)]) + b'f2')
+        (self.prof / 'shader_pairs.tsv').write_text('v\tf\nv\tf2\n')
+        (self.prof / 'shader_map.tsv').write_text('p\tn\tcompute\tf\n')
+        bases = [('v_bp', 'main0_z', 'f_b', 'main0'), ('v_bp', 'main0_z', 'f2_b', 'main0')]
+        computes = [('f_b', 'main0')]
+        runner, _ = self.batched_runner()
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, '_library_digests', wraps=po._library_digests) as digest_calls:
+            self.assertEqual(self.main('--batch-size', '1', '--gpu', 'g18p,g17p', '--os-min', '27.0'), 0)
+            self.assertEqual(digest_calls.call_count, 1)
+        cmap = po.host_constants('ios', '27.0')
+        want_keys = po.bundle_keys3(self.lib, bases, computes, cmap)
+        want_bytes = b'DMPSOIX3' + struct.pack(f'<II{len(want_keys)}Q', 1, len(want_keys), *want_keys)
+        for arch in ('applegpu_g18p', 'applegpu_g17p'):
+            self.assertEqual((self.out / f'{arch}.keys').read_bytes(), want_bytes)
+            for name, gb, gc in (('00001', bases[:1], ()), ('00002', bases[1:], ()), ('c00001', (), computes)):
+                cfg = po.script(self.lib, gb, gc, cmap)
+                want_key = po.archive_key(cfg, po.library_digest(self.lib, gb, gc), arch, 'ios', '27.0', self.compiler)
+                self.assertEqual((self.work / f'batches.{arch}' / name / f'key.{arch}').read_text().strip(), want_key)
 
     def test_library_content_invalidates_archive(self):
         self.main()
@@ -2478,7 +2501,8 @@ class ArchiveTrim(unittest.TestCase):
     def test_arch_trim_strips_air_and_wrapper(self):
         lib = self._lib()
         l1 = self._mtlb29(b'BC\xc0\xde' + b'X' * 508, b'REFLECTION_ONE!!')
-        l2 = self._mtlb29(b'BC\xc0\xde' + b'Y' * 1020, b'REFLECTION_TWO!!')
+        layr = tag(b'LAYR', b'\x21')   # the Metal compiler's tag of a vertex function that writes render_target_array_index
+        l2 = self._mtlb29(b'BC\xc0\xde' + b'Y' * 1020, b'REFLECTION_TWO!!', fn_extra=layr)
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
             for wrapped in (False, True):
@@ -2497,6 +2521,7 @@ class ArchiveTrim(unittest.TestCase):
                 self.assertIn(b'REFLECTION_TWO!!', out)
                 self.assertNotIn(b'XXXX', out)
                 self.assertNotIn(b'YYYY', out)
+                self.assertEqual(out.count(layr + b'ENDT'), 1)
                 # Verify AIR_METALLIB table entries point at valid 16-byte-aligned MTLB headers with air_size == 16.
                 ncmds = struct.unpack_from('<I', out, 16)[0]
                 pos = 32

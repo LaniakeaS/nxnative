@@ -139,6 +139,7 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
     memcpy((uint8_t *)output.contents + offset, &gc, sizeof gc);
     p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = 1, .base_instance = (int32_t)(info[3] & UINT32_MAX)};
     vbuf_prepare(&vs->rf, &range, NULL);   // the vertices the capture reads: streams it reads past get zeros there (vbuf_need)
+    ub_padded_prepare_sh(vs, 0, 1);
     id<MTL4RenderCommandEncoder> en;
     for (int tries = 0;; tries++) {
         en = side_render(); enc_r_pso(en, ps);
@@ -411,8 +412,8 @@ static uint32_t geo_mesh_prims(id<MTLFunction> f) {
 }
 static struct { NvShader *vs, *lean; id<MTLFunction> f; } g_geo_mesh_last;
 // Why a geometry draw took the compute path (geo_mesh_fn, geo_mesh_draw, geo_draw_), counted per pair for the log's "geometry compute path" line (mtl_geocomp_stats)
-enum { GCP_OFF, GCP_PRIM, GCP_INST, GCP_IND, GCP_INDEX, GCP_RAST, GCP_VS, GCP_STAGES, GCP_LEAN, GCP_NOLIB, GCP_IB, GCP_PSO, GCP_SPLIT, GCP_N };
-static const char *const g_gcp_name[GCP_N] = {"mesh draws off", "not a triangle list", "instanced", "indirect", "restart or index type", "rasterizer discard or transform feedback",
+enum { GCP_OFF, GCP_PRIM, GCP_IND, GCP_SHORT, GCP_INST, GCP_INDEX, GCP_RAST, GCP_VS, GCP_STAGES, GCP_LEAN, GCP_NOLIB, GCP_IB, GCP_PSO, GCP_SPLIT, GCP_N };
+static const char *const g_gcp_name[GCP_N] = {"mesh draws off", "not a triangle list", "indirect", "fewer than three vertices or indices", "instanced", "restart or index type", "rasterizer discard or transform feedback",
     "vertex shader without a pulling entry", "tessellation or mesh stages", "no lean kernel", "no mesh library (recorded as a G row)", "index buffer outside a Metal buffer", "mesh pipeline being built", "depth split"};
 static int g_geo_why;   // the reason of the last geo_mesh_fn / geo_mesh_draw that gave the compute path
 static uint64_t g_gcp[GCP_N];
@@ -448,7 +449,9 @@ static id<MTLFunction> geo_mesh_fn(NvProg *pr, const p_draw *dw, const p_draw_id
     if (!geo_mesh_on()) { g_geo_why = GCP_OFF; return nil; }
     int prim = dw ? dw->prim : di->prim, instances = dw ? dw->instances : di->instances, count = dw ? dw->count : di->count;
     NvShader *vs = pr->sh[0];
-    int why = prim != 4 || count < 3 ? GCP_PRIM : instances > 1 ? GCP_INST : (dw ? dw->ind : di->ind) ? GCP_IND : di && (di->itype < 0 || di->itype > 2) ? GCP_INDEX :
+    // An indirect draw leaves count at zero in the recording. Its actual count is in the argument buffer.
+    int why = prim != 4 ? GCP_PRIM : (dw ? dw->ind : di->ind) ? GCP_IND : count < 3 ? GCP_SHORT : instances > 1 ? GCP_INST :
+              di && (di->itype < 0 || di->itype > 2) ? GCP_INDEX :
               S.rast_discard || S.tf_on || (!pr->sh[1] && (!R.has_rt || !R.rt.depth)) ? GCP_RAST :
               !vs || !vs->has_pull || vs->layer_out || vs->discard_fn || !vs->fn ? GCP_VS : pr->sh[3] || pr->sh[4] ? GCP_STAGES : -1;
     if (why >= 0) { g_geo_why = why; return nil; }
@@ -1349,6 +1352,7 @@ static void geo_gs_gpu(const geo_job *j, id<MTLComputePipelineState> __strong *p
     id<MTL4ComputeCommandEncoder> ce;
     g_draw_binst = j->first_instance;
     g_geo_bind[0] = j->input; g_geo_bind[1] = j->output; g_geo_bind[2] = j->raw; g_geo_bind[3] = j->info; g_geo_bind[4] = j->map;
+    ub_padded_prepare_sh(j->gs, 2, 1);
     for (int tries = 0;; tries++) { ce = g_side_enc ?: side_compute(); args_dirty_all(); encode_args(ce, j->gs, 2, 0); if (!side_lost(tries)) break; }
     if (!g_side_enc) return;
     id<MTLComputePipelineState> gps = geo_pso_for(j->gs, "geometry compute", 32, 0); if (!gps) return;
@@ -1367,6 +1371,7 @@ static void geo_capture_one(const geo_job *j) {   // in the helper pass (g_side_
     if (!j->capture_words) return;
     g_draw_binst = j->first_instance;
     memset(g_vbuf_need, 0, sizeof g_vbuf_need);   // a later draw's bounds do not apply here (geo_prepare)
+    ub_padded_prepare_sh(j->vs, 0, 1);
     id<MTL4RenderCommandEncoder> re;
     g_sb_flip = 0;
   for (int tries = 0;; tries++) {
@@ -1393,6 +1398,7 @@ static void geo_gs_one(const geo_job *j) {   // in the helper encoder, as geo_gs
     id<MTL4ComputeCommandEncoder> ce;
     g_draw_binst = j->first_instance;
     g_geo_bind[0] = j->input; g_geo_bind[1] = j->output; g_geo_bind[2] = j->raw; g_geo_bind[3] = j->info; g_geo_bind[4] = j->compact_map ? j->compact_map : j->map;
+    ub_padded_prepare_sh(j->gs, 2, 1);
     for (int tries = 0;; tries++) { ce = g_side_enc ?: side_compute(); args_dirty_all(); encode_args(ce, j->gs, 2, 0); if (!side_lost(tries)) break; }
     if (!g_side_enc) return;
     id<MTLComputePipelineState> gps = geo_pso_for(j->gs, "geometry compute", 32, 0); if (!gps) return;
@@ -1706,6 +1712,7 @@ static int geo_draw_gpu(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, ui
         enc_c_dispatch(ce0, MTLSizeMake(1, 1, 1), MTLSizeMake(tn, 1, 1));
     }
     enc_c_end(ce0);
+    ub_padded_prepare_sh(vs, 0, 1);
 
     id<MTL4RenderCommandEncoder> re;
     g_sb_flip = 0;

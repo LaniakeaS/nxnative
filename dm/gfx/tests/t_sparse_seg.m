@@ -225,20 +225,30 @@ int main(void) { @autoreleasepool {
         h_nvnTextureBuilderSetFormat(&tb_part, NVN_FORMAT_RGBA8);   // 512x512 RGBA8 block-linear = 1 MiB (partial SEG)
         h_nvnTextureBuilderSetStorage(&tb_part, (NVNmemoryPool *)&virt, 3 * SEG);
         CHECK("init partial-segment block-linear tex in seg3", h_nvnTextureInitialize(&t3, &tb_part));
-        CHECK("fully-covered seg0 excluded from gmem_map while empty seg1 and partially-covered seg3 are admitted",
-              !in_table(va + 4096) && in_table(va + SEG + 4096) && in_table(va + 3 * SEG + 2 * MB));
+        CHECK("fully-covered seg0 excluded from gmem_map while empty seg1 and uncovered portion of partial seg3 are admitted",
+              !in_table(va + 4096) && in_table(va + SEG + 4096) && !in_table(va + 3 * SEG + 4096) && in_table(va + 3 * SEG + 2 * MB));
         os_unfair_lock_lock(&g_mu);
         int i0 = pool_peek(va), i1 = pool_peek(va + SEG), i3 = pool_peek(va + 3 * SEG);
         CHECK("seg0 never materialized or made resident", i0 >= 0 && !g_pools[i0].buf && !g_pools[i0].res && g_pools[i0].gmem_skip);
         CHECK("empty seg1 was wired by gmem_map", i1 >= 0 && g_pools[i1].buf && g_pools[i1].res);
-        CHECK("partially-covered seg3 stays wired in gmem_map", i3 >= 0 && g_pools[i3].buf && g_pools[i3].res && !g_pools[i3].gmem_skip);
+        CHECK("partially-covered seg3 carves out 1 MiB texture and wires only 3 MiB uncovered sub-buffer",
+              i3 >= 0 && !g_pools[i3].buf && !g_pools[i3].res && !g_pools[i3].gmem_skip &&
+              g_pools[i3].ngsubs == 1 && pool_gsubs_bytes_locked(&g_pools[i3]) == 3 * MB);
         os_unfair_lock_unlock(&g_mu);
 
-        // Late partial texture init on already-wired seg1 must NOT reclaim seg1 (#4035)
+        // Late partial texture init on already-wired seg1 shrinks seg1 to a 3 MiB carved sub-buffer while keeping uncovered [1 MiB, 4 MiB) mapped (#4035 + #4800)
         h_nvnTextureBuilderSetStorage(&tb_part, (NVNmemoryPool *)&virt, SEG);
         CHECK("init partial block-linear tex in already-wired seg1", h_nvnTextureInitialize(&t1_part, &tb_part));
-        CHECK("partial texture leaves already-wired seg1 in gmem_map", in_table(va + SEG + 2 * MB));
+        CHECK("partial texture keeps uncovered seg1 mapped while carving covered interior",
+              !in_table(va + SEG + 4096) && in_table(va + SEG + 2 * MB));
+        os_unfair_lock_lock(&g_mu);
+        i1 = pool_peek(va + SEG);
+        CHECK("already-wired seg1 transitions to 3 MiB carved sub-buffer on late partial texture",
+              i1 >= 0 && !g_pools[i1].res && g_pools[i1].ngsubs == 1 && pool_gsubs_bytes_locked(&g_pools[i1]) == 3 * MB);
+        os_unfair_lock_unlock(&g_mu);
         h_nvnTextureFinalize(&t1_part);
+        CHECK("finalizing late partial texture immediately restores full seg1 in gmem_map",
+              in_table(va + SEG + 4096) && in_table(va + SEG + 2 * MB));
 
         // Late full-segment texture init on already-wired seg1 reclaims its gmem_map-only buffer
         h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, SEG);
@@ -700,12 +710,14 @@ int main(void) { @autoreleasepool {
         h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_part, 0);
         CHECK("init partial-coverage block-linear tex in 2 MiB ordinary pool", h_nvnTextureInitialize(&t_part, &tb));
 
-        CHECK("fully-covered ordinary pool excluded from gmem_map; partial & empty pools admitted",
-              !in_table(va_full + 4096) && in_table(va_part + 4096) && in_table(va_late + 4096));
+        CHECK("fully-covered ordinary pool excluded from gmem_map; partial uncovered half & empty pools admitted",
+              !in_table(va_full + 4096) && !in_table(va_part + 4096) && in_table(va_part + MB + 4096) && in_table(va_late + 4096));
         os_unfair_lock_lock(&g_mu);
         int ifull = pool_peek(va_full), ipart = pool_peek(va_part), ilate = pool_peek(va_late);
         CHECK("fully-covered ordinary pool not resident and marked gmem_skip", ifull >= 0 && !g_pools[ifull].res && g_pools[ifull].gmem_skip);
-        CHECK("partially-covered ordinary pool stays resident in gmem_map", ipart >= 0 && g_pools[ipart].res && !g_pools[ipart].gmem_skip);
+        CHECK("partially-covered ordinary pool carves out 1 MiB texture and wires only 1 MiB uncovered sub-buffer",
+              ipart >= 0 && !g_pools[ipart].res && !g_pools[ipart].gmem_skip &&
+              g_pools[ipart].ngsubs == 1 && pool_gsubs_bytes_locked(&g_pools[ipart]) == MB);
         CHECK("empty ordinary pool wired before late texture init", ilate >= 0 && g_pools[ilate].res && !g_pools[ilate].gmem_skip);
         os_unfair_lock_unlock(&g_mu);
 
@@ -1100,7 +1112,7 @@ int main(void) { @autoreleasepool {
             CHECK("rp_end() bumped g_mdx_epoch and mdx_live() stayed valid", g_mdx_epoch > ep_before && mdx_live());
             // Also verify mtl_sub_coalesce_step() invalidates cached mdx entries and g_mdx_stop
             g_mdx_stop = (const uint8_t *)0x1234;
-            mtl_sub_coalesce_step();
+            mtl_sub_coalesce_step(0, 1, 0, 1);
             CHECK("mtl_sub_coalesce_step invalidates mdx_live and clears g_mdx_stop", !mdx_live() && g_mdx_stop == NULL);
             finish();
             memset(px, 0, sizeof px);
@@ -1111,6 +1123,91 @@ int main(void) { @autoreleasepool {
             mtl_drain(); munmap(rtm, 65536);
         }
 
+        // 5i. Sparse virtual pool with an unmapped hole:
+        //     - standalone DrawElementsIndirect (pv_mesh_draw + sib_plan)
+        //     - inline multi-draw OP_DRAW_IDX (pv_mesh_draw + pv_mdx_next + sib_plan)
+        //     - prescanned OP_MULTI_DRAW after a leading direct draw (mdx_prescan + sib_plan_range + pv_mdx_draw_range, 0 pass splits)
+        {
+            const size_t HPSZ = 65536, HVSZ = 320u << 10, HOLE_END = 256u << 10;
+            uint8_t *hm0 = pages(HPSZ), *hm1 = pages(HPSZ);
+            pool_t hp0, hp1, hvirt;
+            pool_init_sz(&hp0, hm0, HPSZ, PHYS);
+            pool_init_sz(&hp1, hm1, HPSZ, PHYS);
+            pool_init_sz(&hvirt, NULL, HVSZ, VIRT_GPU);
+            CHECK("map sparse pool with unmapped hole for 5i", map_req1(&hvirt, &hp0, 0, 0, HPSZ) && map_req1(&hvirt, &hp1, HOLE_END, 0, HPSZ));
+            uint64_t hva = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&hvirt);
+            PvVert *hv = (PvVert *)(hm0 + 0x1000);
+            hv[0] = v6[6]; hv[1] = v6[7]; hv[2] = v6[8];                 // offscreen
+            hv[3] = verts[0]; hv[4] = verts[1]; hv[5] = verts[2];        // green
+            hv[6] = (PvVert){{-1.0f, -1.0f, 0.5f, 1.0f}, {0xDEADBEEFu, 0, 0, 0}};   // red (masked out)
+            hv[7] = (PvVert){{ 3.0f, -1.0f, 0.5f, 1.0f}, {0xDEADBEEFu, 0, 0, 0}};
+            hv[8] = (PvVert){{-1.0f,  3.0f, 0.5f, 1.0f}, {0xDEADBEEFu, 0, 0, 0}};
+            uint16_t *hidx = (uint16_t *)hm1;
+            for (uint16_t k = 0; k < 9; k++) hidx[k] = k;
+            uint32_t *hrec = (uint32_t *)(hm0 + 0x2000);
+            memset(hrec, 0, 16 * 20);
+            uint32_t base_fi = (uint32_t)(HOLE_END / 2u);
+            hrec[0]  = 3u; hrec[1]  = 1u; hrec[2]  = base_fi + 0u;   // offscreen
+            hrec[5]  = 3u; hrec[6]  = 1u; hrec[7]  = base_fi + 3u;   // green
+            hrec[10] = 3u; hrec[11] = 1u; hrec[12] = base_fi + 6u;   // red (index 2 >= count 2)
+            *(uint32_t *)(hm0 + 0x3000) = 2u;
+            CHECK("5i sparse pool with hole reports ib_is_sparse", ib_is_sparse(hva) == 1);
+            S.vbuf[0] = (NVNbufferRange){.address = hva + 0x1000, .size = sizeof(PvVert) * 9};
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+            mtl_sub_begin();
+            p_draw_idx d5i = {.prim = 4, .itype = 1, .instances = 1, .ibuf = hva, .ind = hva + 0x2000 + 20};
+            CHECK("pv_mesh_draw handles standalone DrawElementsIndirect across sparse hole", pv_mesh_draw(npr, NULL, &d5i) == 1);
+            finish();
+            memset(px, 0, sizeof px);
+            [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+            CHECK("pv_mesh_draw reads indices past unmapped sparse hole (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+
+            // Inline indirect-count multi-draw (OP_DRAW_IDX x 3) chains via pv_mdx_next over compacted sparse indices.
+            uint8_t icmd[256]; size_t ico = 0;
+            for (int k = 0; k < 3; k++) {
+                p_draw_idx dm = {.prim = 4, .itype = 1, .instances = 1, .ibuf = hva, .ind = hva + 0x2000 + 20u * (uint32_t)k, .mdi_cnt = hva + 0x3000, .mdi_i = k};
+                op_hdr hd = {OP_DRAW_IDX, (uint32_t)(8 + sizeof dm)};
+                memcpy(icmd + ico, &hd, 8); memcpy(icmd + ico + 8, &dm, sizeof dm); ico += 8 + sizeof dm;
+            }
+            op_hdr hend = {OP_END, 8}; memcpy(icmd + ico, &hend, 8);
+            uint64_t fast_before = g_pvm_fast;
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+            mtl_sub_begin();
+            mtl_exec(icmd);
+            finish();
+            memset(px, 0, sizeof px);
+            [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+            CHECK("pv_mesh inline multi-draw chains via pv_mdx_next over sparse compacted IB", g_pvm_fast == fast_before + 2);
+            CHECK("pv_mesh inline multi-draw across sparse hole renders live green and masks past count", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+
+            // Prescanned OP_MULTI_DRAW (leading offscreen direct draw opens pass -> mdx_prescan uses MDXR_TAKE / sib_plan_range -> 0 splits, pv_mdx_draw_range).
+            uint16_t *hdir = (uint16_t *)(hm0 + 0x3100);
+            hdir[0] = 0; hdir[1] = 1; hdir[2] = 2;   // offscreen
+            uint8_t mcmd[256]; size_t mco = 0;
+            p_draw_idx lead = {.prim = 4, .itype = 1, .count = 3, .instances = 1, .ibuf = hva + 0x3100};   // offscreen direct draw
+            op_hdr hlead = {OP_DRAW_IDX, (uint32_t)(8 + sizeof lead)};
+            memcpy(mcmd + mco, &hlead, 8); memcpy(mcmd + mco + 8, &lead, sizeof lead); mco += 8 + sizeof lead;
+            p_multi_draw md5i = {.ind = hva + 0x2000, .cnt = hva + 0x3000, .ibuf = hva, .stride = 20, .max = 16, .prim = 4, .itype = 1};
+            op_hdr hmd = {OP_MULTI_DRAW, (uint32_t)(8 + sizeof md5i)};
+            memcpy(mcmd + mco, &hmd, 8); memcpy(mcmd + mco + 8, &md5i, sizeof md5i); mco += 8 + sizeof md5i;
+            memcpy(mcmd + mco, &hend, 8);
+            fast_before = g_pvm_fast;
+            uint64_t splits_before = g_mdx_splits;
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
+            mtl_sub_begin();
+            mtl_exec(mcmd);
+            finish();
+            memset(px, 0, sizeof px);
+            [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+            CHECK("pv_mesh OP_MULTI_DRAW is prescanned via MDXR_TAKE / sib_plan_range without splitting pass", g_mdx_splits == splits_before && g_mdxr_n > 0);
+            CHECK("pv_mesh OP_MULTI_DRAW uses pv_mdx_draw_range fast loop for trailing draws", g_pvm_fast == fast_before + 15);
+            CHECK("pv_mesh OP_MULTI_DRAW across sparse hole renders live green and masks past count", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&hvirt);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&hp0);
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&hp1);
+            mtl_drain(); munmap(hm0, HPSZ); munmap(hm1, HPSZ);
+        }
+
         g_pv_hw = save_pv_hw;
         memset(&R, 0, sizeof R); state_reset();
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&bigPool);
@@ -1119,6 +1216,153 @@ int main(void) { @autoreleasepool {
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p0);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p1);
         mtl_drain(); munmap(bigMem, BIG_MIN); munmap(pm0, SEG); munmap(pm1, SEG);
+    }
+
+    // 7. Issue #4800 fixes:
+    //    (a) partial-vtex sub-range carving (inward host-page shrink for non-page-aligned boundaries + tail-only wiring +
+    //        no-churn redundant vtex_del + direct-lookup / up_big_src interaction),
+    //    (b) exact-range g_vtouch on REACH_SPAN (no downstream texture segment poisoning), and
+    //    (c) REACH_SPAN retirement view-drop (big_retire_chunks_note) + drain-before-replace on tail unmap.
+    {
+        const size_t PSZ = SEG;
+        uint8_t *pm[5];
+        pool_t ph[5], virt;
+        for (int i = 0; i < 5; i++) {
+            pm[i] = mmap(NULL, PSZ, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            CHECK("alloc phys pool for #4800 tests", pm[i] != MAP_FAILED);
+            memset(pm[i], 0x20 + i, PSZ);
+            pool_init_sz(&ph[i], pm[i], PSZ, NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS);
+        }
+        pool_init_sz(&virt, NULL, 6 * SEG, NVN_MEMORY_POOL_FLAGS_VIRTUAL);
+        h_nvnMemoryPoolGetBufferAddress((NVNmemoryPool *)&virt);
+        uint64_t va = (uint64_t)(uintptr_t)virt.mem;
+        mtl_sub_begin();
+
+        // 7a. Non-64KB-aligned texture in a 1.5 MiB mapped run + non-page-aligned boundary safety (PRAGMATA #4035)
+        const size_t RUN15 = 1536 * 1024;   // 1.5 MiB (24 x 64 KiB pages)
+        CHECK("map 1.5 MiB run in seg0 for tail-carve test", map_req1(&virt, &ph[0], 0, 0, RUN15));
+        // 512x512 RGBA8 = 1 MiB at +4 KiB (shares the first 16 KiB host page [0, 16 KiB) and trailing page [1 MiB, 1 MiB + 16 KiB)!)
+        NVNtexture t_unaligned;
+        NVNtextureBuilder tb_u;
+        h_nvnTextureBuilderSetDefaults(&tb_u);
+        h_nvnTextureBuilderSetTarget(&tb_u, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb_u, 512); h_nvnTextureBuilderSetHeight(&tb_u, 512);
+        h_nvnTextureBuilderSetFormat(&tb_u, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetStorage(&tb_u, (NVNmemoryPool *)&virt, 4096);
+        CHECK("init 1 MiB texture at +4 KiB inside 1.5 MiB run", h_nvnTextureInitialize(&t_unaligned, &tb_u));
+        // Shared leading page [0, 16 KiB) and trailing [1 MiB, 1.5 MiB) stay mapped; interior [16 KiB, 1 MiB) is carved out!
+        CHECK("shared boundary page [0, 16 KiB) and uncovered tail stay mapped while interior [16 KiB, 1 MiB) is carved",
+              in_table(va + 0) && in_table(va + 8192) && !in_table(va + 32768) && !in_table(va + 512 * 1024) &&
+              in_table(va + MB + 4096) && in_table(va + RUN15 - 4096));
+        os_unfair_lock_lock(&g_mu);
+        int i_u = pool_peek(va);
+        uint64_t wired_u = i_u >= 0 ? pool_gsubs_bytes_locked(&g_pools[i_u]) : 0;
+        CHECK("inward page-aligned carving keeps 2 sub-buffers totaling <= 544 KiB (saved ~1 MiB)",
+              i_u >= 0 && !g_pools[i_u].res && g_pools[i_u].ngsubs == 2 && wired_u <= 544 * 1024);
+        CHECK("pool_gmem_whole_locked returns 0 for carved partial-vtex pool (up_big_src uses temp src)",
+              i_u >= 0 && !pool_gmem_whole_locked(&g_pools[i_u]));
+        os_unfair_lock_unlock(&g_mu);
+
+        // Redundant smaller texture inside already-wired tail does NOT bump g_pool_gen when finalized
+        NVNtexture t_tail_small;
+        h_nvnTextureBuilderSetWidth(&tb_u, 64); h_nvnTextureBuilderSetHeight(&tb_u, 64);   // 16 KiB (< 128 KiB min hole)
+        h_nvnTextureBuilderSetStorage(&tb_u, (NVNmemoryPool *)&virt, MB + 64 * 1024);
+        CHECK("init small 16 KiB texture in wired tail", h_nvnTextureInitialize(&t_tail_small, &tb_u));
+        uint64_t pgen_before_del = atomic_load(&g_pool_gen);
+        h_nvnTextureFinalize(&t_tail_small);
+        CHECK("finalizing texture inside already-wired sub-buffer leaves g_pool_gen unchanged",
+              atomic_load(&g_pool_gen) == pgen_before_del);
+
+        // Direct lookup on carved pool cleanly drops gsubs and promotes to whole pool buffer
+        void *db = NULL; uint64_t doff = 0;
+        CHECK("direct lookup on carved partial-vtex pool succeeds", mtl_addr(va + 0x1000, 0x1000, &db, &doff) && db);
+        os_unfair_lock_lock(&g_mu);
+        i_u = pool_peek(va);
+        CHECK("direct lookup drops gsubs and wires whole pool once",
+              i_u >= 0 && g_pools[i_u].res && g_pools[i_u].ngsubs == 0 && g_pools[i_u].gsubs == NULL);
+        os_unfair_lock_unlock(&g_mu);
+        h_nvnTextureFinalize(&t_unaligned);
+        CHECK("unmap seg0 after 7a", map_req1(&virt, NULL, 0, 0, RUN15));
+        mtl_sub_commit(); mtl_drain(); defer_drain(); mtl_sub_begin();
+
+        // 7b. Exact-range g_vtouch on REACH_SPAN: downstream pure-texture segments are NOT poisoned
+        for (int i = 0; i < 5; i++) CHECK("map seg for 7b/7c", map_req1(&virt, &ph[i], (uint64_t)i * SEG, 0, SEG));
+        NVNtexture t_s1, t_s2;
+        NVNtextureBuilder tb_full;
+        h_nvnTextureBuilderSetDefaults(&tb_full);
+        h_nvnTextureBuilderSetTarget(&tb_full, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb_full, 1024); h_nvnTextureBuilderSetHeight(&tb_full, 1024);
+        h_nvnTextureBuilderSetFormat(&tb_full, NVN_FORMAT_RGBA8);   // 4 MiB = full SEG
+        h_nvnTextureBuilderSetStorage(&tb_full, (NVNmemoryPool *)&virt, SEG);
+        CHECK("init full texture in seg1", h_nvnTextureInitialize(&t_s1, &tb_full));
+        h_nvnTextureBuilderSetStorage(&tb_full, (NVNmemoryPool *)&virt, 2 * SEG);
+        CHECK("init full texture in seg2", h_nvnTextureInitialize(&t_s2, &tb_full));
+
+        // Unbuffered MTL_LEN_UNKNOWN lookup at seg0 creates a 20 MiB REACH_SPAN across seg0..seg4
+        void *sp1 = NULL; uint64_t so1 = 0, sg1 = 0, sl1 = 0;
+        CHECK("unbuffered MTL_LEN_UNKNOWN at seg0 creates 20 MiB REACH_SPAN",
+              mtl_gpu_addr_len_why(va + 0x1000, MTL_LEN_UNKNOWN, &sp1, &so1, &sg1, &sl1, "test-7b") &&
+              sp1 && sl1 >= 20 * MB - 0x1000);
+        os_unfair_lock_lock(&g_mu);
+        CHECK("REACH_SPAN marks seg0 in g_vtouch without poisoning downstream seg1/seg2",
+              vtouch_overlaps(va, va + SEG) && !vtouch_overlaps(va + SEG, va + 2 * SEG) && !vtouch_overlaps(va + 2 * SEG, va + 3 * SEG));
+        os_unfair_lock_unlock(&g_mu);
+
+        // 7c. Create an idle TARGET_BUFFER texture viewing the 20 MiB REACH_SPAN, then unmap 64 KiB at tail of seg4
+        //     and immediately request a replacement REACH_SPAN at seg0: old 20 MiB span must be drained and removed from g_res!
+        NVNtexture t_buf;
+        NVNtextureBuilder tb_buf;
+        h_nvnTextureBuilderSetDefaults(&tb_buf);
+        h_nvnTextureBuilderSetTarget(&tb_buf, NVN_TEXTURE_TARGET_BUFFER);
+        h_nvnTextureBuilderSetWidth(&tb_buf, 1024);
+        h_nvnTextureBuilderSetFormat(&tb_buf, NVN_FORMAT_R32F);
+        h_nvnTextureBuilderSetStorage(&tb_buf, (NVNmemoryPool *)&virt, 0x2000);
+        CHECK("init TARGET_BUFFER texture over 20 MiB REACH_SPAN", h_nvnTextureInitialize(&t_buf, &tb_buf));
+        @autoreleasepool {
+            id<MTLTexture> mt_tbuf = tex_mtl((const tex_t *)&t_buf);
+            CHECK("TARGET_BUFFER texture views the 20 MiB REACH_SPAN buffer",
+                  mt_tbuf != nil && (__bridge void *)mt_tbuf.buffer == sp1);
+        }
+        __weak id<MTLBuffer> old_span_weak = (__bridge id<MTLBuffer>)sp1;
+        mtl_sub_commit(); mtl_drain(); mtl_sub_begin();
+
+        // Tail unmap of 64 KiB at end of seg4 (exact 0x7bcb970000+0x15e80000 -> +0x15e20000 pattern from #4800)
+        CHECK("tail-unmap 64 KiB of seg4 invalidates 20 MiB REACH_SPAN",
+              map_req1(&virt, NULL, 5 * SEG - 65536, 0, 65536));
+        CHECK("dead span counter is non-zero after REACH_SPAN retirement",
+              atomic_load(&g_dead_span_n) > 0);
+
+        // Verify pure-texture seg1/seg2 stay skipped in gmem_map after REACH_SPAN removal (not poisoned by vtouch!)
+        CHECK("pure-texture seg1 and seg2 stay out of gmem_map after REACH_SPAN removal",
+              !in_table(va + SEG + 4096) && !in_table(va + 2 * SEG + 4096));
+
+        // Immediately look up seg0 with MTL_LEN_UNKNOWN to build the replacement ~20 MiB REACH_SPAN:
+        // vspan_drain must drop the stale TARGET_BUFFER view and drain the old 20 MiB span BEFORE allocating the replacement!
+        void *sp2 = NULL; uint64_t so2 = 0, sg2 = 0, sl2 = 0;
+        CHECK("replacement MTL_LEN_UNKNOWN creates shrunk REACH_SPAN after draining predecessor",
+              mtl_gpu_addr_len_why(va + 0x1000, MTL_LEN_UNKNOWN, &sp2, &so2, &sg2, &sl2, "test-7c") &&
+              sp2 && sl2 < sl1);
+        id<MTLBuffer> old_span_strong = old_span_weak;
+        os_unfair_lock_lock(&g_res_mu);
+        int old_still_res = old_span_strong ? res_has_locked(old_span_strong) : 0;
+        os_unfair_lock_unlock(&g_res_mu);
+        int dead_ov = 0;
+        os_unfair_lock_lock(&g_mu);
+        vspan_dead_query_locked(va, va + 5 * SEG, &dead_ov, NULL, NULL);
+        os_unfair_lock_unlock(&g_mu);
+        CHECK("retired 20 MiB REACH_SPAN deallocated and left residency set before replacement (no 2x overlap)",
+              !old_span_strong && !old_still_res && !dead_ov);
+        old_span_strong = nil;
+
+        h_nvnTextureFinalize(&t_buf);
+        h_nvnTextureFinalize(&t_s1);
+        h_nvnTextureFinalize(&t_s2);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
+        for (int i = 0; i < 5; i++) {
+            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&ph[i]);
+            munmap(pm[i], PSZ);
+        }
+        mtl_sub_commit(); mtl_drain(); defer_drain();
     }
 
     printf("t_sparse_seg: %d checks, %d failed\n", checks, failed);

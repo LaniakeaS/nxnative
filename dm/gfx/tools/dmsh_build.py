@@ -1020,6 +1020,7 @@ def finish(key, w, j, c1):
     src = dmsh_rewrite.mul_extended(src)   # scalar extended products without the optnone wrapper (see mul_extended)
     try: src = dmsh_rewrite.float_add_msl(src)   # a float add's compare-and-swap loop as one native atomic add (see float_add_msl)
     except ValueError as e: return 'float atomic add rewrite failed', str(e)[:160], None
+    src = dmsh_rewrite.noop_rmw_atomics(src)   # identity RMW atomics (InterlockedOr/Add/Xor 0, And ~0) as atomic_load_explicit (see noop_rmw_atomics)
     try: src = dmsh_rewrite.gather_offsets(src)   # four gathers instead of a wrapper's loop over their offsets (see gather_offsets)
     except ValueError as e: return 'gather offsets rewrite failed', str(e)[:160], None
     src = dmsh_rewrite.ldsm_barriers(src)   # LDSM's brackets order device memory as well: the barrier after the reads waits for them (see ldsm_barriers); before hmma_msl, whose helper has barriers of its own
@@ -1082,6 +1083,8 @@ def finish(key, w, j, c1):
         src = dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(src, mesh['kind'] if mesh else j['stage'])); open(msl, 'w').write(src)   # native stages were translated as cs; mesh searches stay inline (see raw_noinline, raw_cache_by_value)
     if 'dmsh_sparse_storage_' in src:
         src = dmsh_rewrite.sparse_storage_inline(src, mesh['kind'] if mesh else j['stage']); open(msl, 'w').write(src)   # let LLVM outline sparse helpers in huge shaders; mesh stays inline (see sparse_storage_inline)
+    if 'dm_pool_read_1d(' in src:
+        src = dmsh_reflect.hoist_pool_read_1d(src, mesh['kind'] if mesh else j['stage']); open(msl, 'w').write(src)   # hoist loop-invariant 1D buffer pool resolutions and unswitch fast buffer path (see hoist_pool_read_1d)
     pad = []
     if j['stage'] == 'vs':   # outputs start as (0,0,0,1) (see vs_init); no point size beside a layer output (see vs_layer); the base instance from Metal (see vs_base_instance)
         src = dmsh_entry.vs_base_instance(dmsh_entry.vs_layer(dmsh_entry.vs_init(src))); open(msl, 'w').write(src)
@@ -1156,7 +1159,7 @@ def finish(key, w, j, c1):
             'threadgroup_size': j.get('local'), 'c1': c1.hex(), 'notes': res['notes'] + (['not in the answer table, queries use defaults'] if j.get('no_facts') else []), 'drv_reads': dr, 'drv_unfillable': dmsh_reflect.unfillable(dr, mesh['kind'] if mesh else j['stage']),
             'bindings': binds,
             'vertex_inputs': [{'location': int(m.group(3)), 'msl_type': m.group(1)} for m in dmsh_reflect.attributes(src)],
-            'raster': {**dmsh_reflect.raster_facts(j['stage'], src), **({'omap': ps_omap(open(j['code'], 'rb').read())} if j['stage'] == 'ps' else {})}, 'vs_pad': pad, **({'tess': tess} if tess else {})}
+            'raster': {**dmsh_reflect.raster_facts(j['stage'], src, c1), **({'omap': ps_omap(open(j['code'], 'rb').read())} if j['stage'] == 'ps' else {})}, 'vs_pad': pad, **({'tess': tess} if tess else {})}
     refl.update(side)   # the alpha test and logic operation entry points and the readable-tile version (ps_libraries); the pulling and shadow-input libraries (vs_libraries)
     if early_src:
         refl['entry_early'] = 'main0_early'

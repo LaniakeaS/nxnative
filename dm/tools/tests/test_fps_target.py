@@ -222,12 +222,19 @@ class REEngineTest(unittest.TestCase):
     LOOP = 0x1000
     ACCESSORS = 0x2000
 
-    def make_image(self, *, other_slot=False, other_fixed_rate=False, rise_schedule=False, base_mismatch=False):
+    def make_image(self, *, other_slot=False, other_fixed_rate=False, rise_schedule=False, switch2=False, base_mismatch=False):
         img = image()
         names = b'via.Application\0get_MaxFps\0set_MaxFps\0'
         img[RO:RO + len(names)] = names
         limit = FIELD + 4
-        if rise_schedule:
+        if switch2:
+            base_reg = 14
+            fixed_base = 13 if base_mismatch else base_reg
+            loop = [ldr_s(base_reg, 19, FIELD), 0xd503201f, ldr_s(1, 19, limit), 0xaa0003f4,
+                    fdiv(13, base_reg, 1), 0x1e600900, 0x1e2021a0, 0xbd041e60,
+                    ldr_s(0, 19, FIELD if other_fixed_rate else limit), 0xaa1503f6,
+                    fdiv(1, fixed_base, 0), 0xbd041e60]
+        elif rise_schedule:
             base_reg = 14
             fixed_base = 13 if base_mismatch else base_reg
             loop = [ldr_s(base_reg, 19, FIELD), ldr_s(1, 19, limit), fdiv(11, base_reg, 1),
@@ -240,27 +247,31 @@ class REEngineTest(unittest.TestCase):
                     ldr_s(0, 19, FIELD if other_fixed_rate else limit), 0xf9000bf9,
                     fdiv(1, 12 if base_mismatch else 13, 0)]
         struct.pack_into(f'<{len(loop)}I', img, self.LOOP, *loop)
+        stride = 32 if switch2 else 20
         for j, field in enumerate((FIELD, FIELD, limit, limit)):
-            at = self.ACCESSORS + j * 20
+            at = self.ACCESSORS + j * stride
             load = ldr_s(0, 8, field)
-            code = obj(at, GLOBAL, got=True) + [load if j % 2 == 0 else load & ~0x00400000, RET]
+            code = obj(at, GLOBAL, got=not switch2) + [load if j % 2 == 0 else load & ~0x00400000, RET]
             if other_slot and j == 3:
-                code[1] = LDRX(8, 8, ((GOT + 8) & 0xfff) // 8)
+                code[1] = ADDI(8, 8, (GLOBAL2 & 0xfff)) if switch2 else LDRX(8, 8, ((GOT + 8) & 0xfff) // 8)
             struct.pack_into('<5I', img, at, *code)
         return img
 
     def test_re_engine_rate_and_global(self):
-        for kw in ({}, {'rise_schedule': True}):
-            with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 40)]):
+        for kw in ({}, {'rise_schedule': True}, {'switch2': True}):
+            with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 64)]):
                 ptr, field, why = fps_target.find_float(bytes(self.make_image(**kw)), TEXT, DATA, END)
             self.assertEqual((ptr, field), (GLOBAL, FIELD + 4), why)
 
     def test_rejects_disagreement_between_the_accessors_or_timing_paths(self):
-        with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 40)]):
+        with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 64)]):
             for kw in ({'other_slot': True}, {'other_fixed_rate': True}, {'base_mismatch': True},
                        {'rise_schedule': True, 'other_fixed_rate': True},
-                       {'rise_schedule': True, 'base_mismatch': True}):
-                self.assertIsNone(fps_target.find_re_engine(bytes(self.make_image(**kw)), TEXT, DATA)[0])
+                       {'rise_schedule': True, 'base_mismatch': True},
+                       {'switch2': True, 'other_slot': True},
+                       {'switch2': True, 'other_fixed_rate': True},
+                       {'switch2': True, 'base_mismatch': True}):
+                self.assertIsNone(fps_target.find_re_engine(bytes(self.make_image(**kw)), TEXT, DATA, END)[0])
 
 
 class MTFrameworkTest(unittest.TestCase):
@@ -727,7 +738,9 @@ class KatanaFpsModeTest(unittest.TestCase):
 
 class KatanaFpsTableModeTest(unittest.TestCase):
     def make_image(self, mode_addr=0xa600, got_slot=0xa080, use_got=False,
-                   readers=4, with_writer=True, duplicate=False):
+                   readers=4, with_writer=True, duplicate=False, use_smull=False,
+                   unrelated_idx=False, unrelated_tab=False, unrelated_stride=False,
+                   use_smsubl=False, neighbor_global=None):
         img = bytearray(END)
         struct.pack_into('<I', img, 4, MOD0)
         img[MOD0:MOD0 + 4] = b'MOD0'
@@ -747,33 +760,62 @@ class KatanaFpsTableModeTest(unittest.TestCase):
 
         def emit_reader(at, addr, via_got=False):
             words = []
+            if neighbor_global is not None:
+                words.append(ADRP(12, at, neighbor_global))
+                words.append(0xb980018c | (((neighbor_global & 0xfff) // 4) << 10))  # ldrsw x12, [x12, #lo]
+            p_load = at + len(words) * 4
             if via_got:
-                words.append(ADRP(8, at, got_slot))
+                words.append(ADRP(8, p_load, got_slot))
                 words.append(LDRX(8, 8, (got_slot & 0xfff) // 8))
                 words.append(0xb9800108)                                          # ldrsw x8, [x8]
             else:
-                words.append(ADRP(8, at, addr))
+                words.append(ADRP(8, p_load, addr))
                 words.append(0xb9800108 | (((addr & 0xfff) // 4) << 10))          # ldrsw x8, [x8, #lo]
-            p_tab = at + len(words) * 4
-            words.extend([
-                ADRP(10, p_tab, tab),
-                0x9100014a | ((tab & 0xfff) << 10),                               # add x10, x10, #tab_lo
-                0x52800289,                                                        # mov w9, #0x14
-                0x9b292908,                                                        # smaddl x8, w8, w9, x10
-                RET,
-            ])
+            idx = 2 if unrelated_idx else 8
+            sreg = 3 if unrelated_stride else 9
+            if use_smull:
+                words.append(0x52800289)                                          # mov w9, #0x14
+                words.append(0x9b207c08 | (sreg << 16) | (idx << 5))              # smull x8, wIdx, wS
+                p_tab = at + len(words) * 4
+                words.extend([
+                    ADRP(10, p_tab, tab),
+                    0x9100014a | ((tab & 0xfff) << 10),                           # add x10, x10, #tab_lo
+                    0xb8686948 if not unrelated_tab else 0xb8686888,              # ldr w8, [x10/x4, x8]
+                    RET,
+                ])
+            else:
+                p_tab = at + len(words) * 4
+                ra = 4 if unrelated_tab else 10
+                op = 0x9b208008 if use_smsubl else 0x9b200008
+                words.extend([
+                    ADRP(10, p_tab, tab),
+                    0x9100014a | ((tab & 0xfff) << 10),                           # add x10, x10, #tab_lo
+                    0x52800289,                                                    # mov w9, #0x14
+                    op | (sreg << 16) | (ra << 10) | (idx << 5),                  # smaddl/smsubl x8, wIdx, wS, xA
+                    RET,
+                ])
             struct.pack_into(f'<{len(words)}I', img, at, *words)
 
         def emit_writer(at, addr):
+            idx = 2 if unrelated_idx else 1
+            sreg = 3 if unrelated_stride else 8
+            ra = 4 if unrelated_tab else 9
+            op = 0x9b208008 if use_smsubl else 0x9b200008
             words = [
                 ADRP(8, at, addr),
                 ADRP(9, at + 4, tab),
                 0x91000129 | ((tab & 0xfff) << 10),                               # add x9, x9, #tab_lo
                 0xb9000101 | (((addr & 0xfff) // 4) << 10),                       # str w1, [x8, #lo]
                 0x52800288,                                                        # mov w8, #0x14
-                0x9b282428,                                                        # smaddl x8, w1, w8, x9
-                RET,
+                op | (sreg << 16) | (ra << 10) | (idx << 5),                      # smaddl/smsubl x8, wIdx, wS, xA
             ]
+            if neighbor_global is not None:
+                p_nb = at + len(words) * 4
+                words.extend([
+                    ADRP(12, p_nb, neighbor_global),
+                    0xb9000180 | (((neighbor_global & 0xfff) // 4) << 10),        # str w0, [x12, #lo]
+                ])
+            words.append(RET)
             struct.pack_into(f'<{len(words)}I', img, at, *words)
 
         for i in range(readers):
@@ -786,11 +828,34 @@ class KatanaFpsTableModeTest(unittest.TestCase):
             emit_writer(0x2800, mode_addr + 8)
         return bytes(img)
 
-    def test_finds_direct_and_got_readers(self):
+    def test_finds_direct_got_and_smull_readers(self):
         got, why = fps_target.find_katana_fps_table_mode(self.make_image(use_got=False), TEXT, RO, DATA, END)
         self.assertEqual(got, 0xa600, why)
         got2, why2 = fps_target.find_katana_fps_table_mode(self.make_image(use_got=True), TEXT, RO, DATA, END)
         self.assertEqual(got2, 0xa600, why2)
+        got3, why3 = fps_target.find_katana_fps_table_mode(self.make_image(use_smull=True), TEXT, RO, DATA, END)
+        self.assertEqual(got3, 0xa600, why3)
+
+    def test_unrelated_index_table_stride_or_smsubl_rejected(self):
+        for kw in (
+            {'unrelated_idx': True},
+            {'unrelated_idx': True, 'use_smull': True},
+            {'unrelated_tab': True},
+            {'unrelated_tab': True, 'use_smull': True},
+            {'unrelated_stride': True},
+            {'use_smsubl': True},
+        ):
+            with self.subTest(**kw):
+                self.assertEqual(
+                    fps_target.find_katana_fps_table_mode(self.make_image(**kw), TEXT, RO, DATA, END),
+                    (None, ''),
+                )
+
+    def test_unrelated_neighbor_global_ignored(self):
+        got, why = fps_target.find_katana_fps_table_mode(
+            self.make_image(neighbor_global=0xa620), TEXT, RO, DATA, END
+        )
+        self.assertEqual(got, 0xa600, why)
 
     def test_requires_enough_readers_and_writer(self):
         self.assertEqual(
@@ -908,6 +973,101 @@ class CryEngineFpsTest(unittest.TestCase):
         got2, why2 = self._run(self.make_image(dup_period=True))
         self.assertIsNone(got2)
         self.assertTrue(why2.startswith('[RED] '), why2)
+
+
+class DragonEngineFpsTest(unittest.TestCase):
+    def make_image(self, *, mode_va=0xa680, init_val=4, mode_reg=8, idx_reg=19,
+                   with_t4=True, with_t5=True, with_all_imms=True, with_udiv=True,
+                   use_add=False, duplicate=False):
+        img = bytearray(END)
+        t4_va = RO + 0x110
+        t5_va = RO + 0x220
+        if with_t4:
+            struct.pack_into('<4I', img, t4_va, 8333333, 11111111, 16666666, 33333333)
+        if with_t5:
+            struct.pack_into('<5I', img, t5_va, 8333333, 8333333, 11111111, 16666666, 33333333)
+        struct.pack_into('<I', img, mode_va, init_val)
+        if duplicate:
+            struct.pack_into('<I', img, mode_va + 8, init_val)
+
+        def emit_fn(at, va, mr, ir):
+            words = []
+            p = lambda: at + len(words) * 4
+            if use_add:
+                words.extend([
+                    ADRP(mr, p(), va),
+                    0x91000000 | (mr << 5) | mr | ((va & 0xfff) << 10),   # add xM, xM, #lo
+                    0xb9400000 | (mr << 5) | mr,                           # ldr wM, [xM]
+                ])
+            else:
+                words.extend([
+                    ADRP(mr, p(), va),
+                    0xb9400000 | (mr << 5) | mr | (((va & 0xfff) // 4) << 10),  # ldr wM, [xM, #lo]
+                ])
+            # Scene-cap clamps (csel + csinc) preserving mr
+            words.extend([
+                0x1a8b0000 | (mr << 5) | mr,                               # csel wM, wM, w11, eq
+                0x1a9f8400 | (mr << 5) | mr,                               # csinc wM, wM, wzr, hi
+                0x51000400 | (mr << 5) | ir,                               # sub wIdx, wM, #1
+                0x52800f0a,                                                # mov w10, #120
+                0x52800b4a,                                                # mov w10, #90
+                0x5280078a,                                                # mov w10, #60
+            ])
+            if with_all_imms:
+                words.append(0x528003ca)                                   # mov w10, #30
+            # T4 lookup: adrp x12, t4; add x12, x12, #lo; ldr w12, [x12, wIdx, sxtw #2]
+            words.extend([
+                ADRP(12, p(), t4_va),
+                0x9100018c | ((t4_va & 0xfff) << 10),
+                0xb860d98c | (ir << 16),
+            ])
+            # T5 lookup: adrp x9, t5; add x9, x9, #lo; ldr w23, [x9, wM, sxtw #2]
+            words.extend([
+                ADRP(9, p(), t5_va),
+                0x91000129 | ((t5_va & 0xfff) << 10),
+                0xb860d937 | (mr << 16),
+            ])
+            if with_udiv:
+                words.extend([
+                    0x52800788,                                            # mov w8, #60
+                    0x1aca0914,                                            # udiv w20, w8, w10
+                ])
+            words.append(RET)
+            struct.pack_into(f'<{len(words)}I', img, at, *words)
+
+        emit_fn(0x1000, mode_va, mode_reg, idx_reg)
+        if duplicate:
+            emit_fn(0x2000, mode_va + 8, 9, 20)
+        return bytes(img)
+
+    def test_finds_direct_add_and_shifted_registers(self):
+        got, why = fps_target.find_dragon_fps_mode(self.make_image(), TEXT, RO, DATA, END)
+        self.assertEqual(got, 0xa680, why)
+        got2, why2 = fps_target.find_dragon_fps_mode(
+            self.make_image(use_add=True, mode_reg=11, idx_reg=22, mode_va=0xa704), TEXT, RO, DATA, END
+        )
+        self.assertEqual(got2, 0xa704, why2)
+
+    def test_rejects_missing_invariants_or_bad_initial_value(self):
+        cases = (
+            ('no_t4', self.make_image(with_t4=False)),
+            ('no_t5', self.make_image(with_t5=False)),
+            ('missing_imm', self.make_image(with_all_imms=False)),
+            ('no_udiv', self.make_image(with_udiv=False)),
+            ('init_0', self.make_image(init_val=0)),
+            ('init_5', self.make_image(init_val=5)),
+        )
+        for name, img in cases:
+            with self.subTest(case=name):
+                self.assertEqual(
+                    fps_target.find_dragon_fps_mode(img, TEXT, RO, DATA, END),
+                    (None, ''),
+                )
+
+    def test_multiple_candidates_fail_closed(self):
+        got, why = fps_target.find_dragon_fps_mode(self.make_image(duplicate=True), TEXT, RO, DATA, END)
+        self.assertIsNone(got)
+        self.assertTrue(why.startswith('[RED] '), why)
 
 
 if __name__ == '__main__':

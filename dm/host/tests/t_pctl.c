@@ -196,7 +196,9 @@ int main(void) {
     }
     // GameChat's virtual camera window: the host's off-screen native window, not 0 (Star Fox passes it to NVN window creation without checking for 0)
     uint64_t (*vwin)(const void *) = hook("_ZN2nn4chat34GetVirtualCameraNativeWindowHandleEPKNS0_17VirtualCameraTypeE");
-    if (vwin) { uint64_t nw = vwin(NULL); CHECK(nw && dm_native_window_offscreen((const void *)(uintptr_t)nw), "the virtual camera's native window is the off-screen one"); }
+    void *offscreen = dm_native_window_offscreen_handle();
+    CHECK(offscreen && dm_native_window_offscreen(offscreen), "shared off-screen native window handle is recognized as off-screen");
+    if (vwin) { uint64_t nw = vwin(NULL); CHECK(nw && (const void *)(uintptr_t)nw == offscreen && dm_native_window_offscreen((const void *)(uintptr_t)nw), "the virtual camera's native window is the off-screen one"); }
     int other = 0;
     CHECK(!dm_native_window_offscreen(NULL) && !dm_native_window_offscreen(&other), "display or null native windows are not off-screen");
     // GameChat's local camera mode event and mode query (CameraImageProcessingMode is 1 byte, uint8_t)
@@ -215,6 +217,11 @@ int main(void) {
               "local camera mode writes 1-byte default without clobbering adjacent bytes");
         CHECK(cam_mode_get(NULL) == RES_OK, "local camera mode tolerates null out pointer");
     }
+    // The members a game keeps its screen from, with no chat: the SDK's own read the service object Initialize would have made
+    void (*set_disallow)(const void *, int) = hook("_ZN2nn4chat28SetScreenSharingDisallowListEPKNS_7account23NetworkServiceAccountIdEi");
+    void (*clear_disallow)(void) = hook("_ZN2nn4chat30ClearScreenSharingDisallowListEv");
+    CHECK(set_disallow && clear_disallow, "the GameChat screen sharing disallow list takeovers");
+    if (set_disallow && clear_disallow) { uint64_t ids[2] = {1, 2}; set_disallow(ids, 2); set_disallow(NULL, 0); clear_disallow(); }
     // GameChat's local camera zoom, the camera play support applet and the members' audio streams, with no camera and no chat
     Result (*zoom_ev)(void *) = hook("_ZN2nn4chat48AttachToLocalCameraZoomMagnificationChangedEventEPNS_2os11SystemEventE");
     float (*zoom_get)(void) = hook("_ZN2nn4chat31GetLocalCameraZoomMagnificationEv");

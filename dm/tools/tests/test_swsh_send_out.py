@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import engine_patches
+from patches import game_swsh
 import nso_asm as asm
 
 
@@ -50,7 +50,7 @@ def fixture(update=0x5000, slot=0xc8, model=8, temp=9):
 
 class SendOut(unittest.TestCase):
     def test_match_by_layout_and_pure_setters(self):
-        locate = engine_patches._swsh_send_out
+        locate = game_swsh._swsh_send_out
         for update, slot, model, temp in ((0x5000, 0xc8, 8, 9), (0x7f00, 0xd0, 12, 14)):
             args = fixture(update, slot, model, temp)
             self.assertEqual(locate(*args), (0, slot, tuple(address - update for address in (0x1120, 0x1240, 0x1360))))
@@ -70,11 +70,11 @@ class SendOut(unittest.TestCase):
         vm.mem_map(0, 0x50000)
         args = fixture()
         vm.mem_write(0, bytes(args[0].image))
-        rule = engine_patches.sword_shield_battle_timing
+        rule = game_swsh.sword_shield_battle_timing
         module, counted, constructors, pointers = args
         found = dict(rule['reviewed'][0], counted_words=(asm.NOP,) * 5,
-                     send_out=engine_patches._swsh_send_out(module, counted, constructors, pointers),
-                     recoil=engine_patches._swsh_recoil(module, 0x10000, counted, constructors))
+                     send_out=game_swsh._swsh_send_out(module, counted, constructors, pointers),
+                     recoil=game_swsh._swsh_recoil(module, 0x10000, counted, constructors))
         self.assertEqual(found['recoil'], (None, ()))
         others = {label: 0x2000 + index * 0x1000 for index, label in enumerate(rule['others'])}
         code = []

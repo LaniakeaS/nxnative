@@ -299,6 +299,8 @@ HLE_FORCE("_ZN2nn10streamplay18GetGuestJcmsStatesEPNS0_14GuestJcmsStateEiRKNS0_1
 HLE_FORCE("_ZN2nn4chat10InitializeEv", "GameChat (chat:u): ready, no chat", void, h_chat_Init, void) {}
 HLE_FORCE("_ZN2nn4chat10IsChattingEv", "GameChat: not chatting", unsigned, h_chat_IsChatting, void) { return 0; }
 HLE_FORCE("_ZN2nn4chat20SetScreenSharingModeENS0_17ScreenSharingModeE", "GameChat screen sharing mode: no chat to share with", void, h_chat_ShareMode, int mode) { (void)mode; }
+HLE_FORCE("_ZN2nn4chat28SetScreenSharingDisallowListEPKNS_7account23NetworkServiceAccountIdEi", "GameChat members not to share the screen with: no chat to share with", void, h_chat_SetDisallow, const void *ids, int n) { (void)ids; (void)n; }
+HLE_FORCE("_ZN2nn4chat30ClearScreenSharingDisallowListEv", "GameChat members not to share the screen with, cleared (no chat)", void, h_chat_ClearDisallow, void) {}
 HLE_FORCE("_ZN2nn4chat28AttachToRoomInfoChangedEventEPNS_2os11SystemEventE", "GameChat room info event: bound, never signaled (no chat room)", Result, h_chat_RoomEvent, void *ev) {
     hle_bind_system_event(ev, 0); return RES_OK;
 }
@@ -368,8 +370,10 @@ HLE_FORCE("_ZN2nn4chat19EnableVirtualCameraEPNS0_17VirtualCameraTypeE", "GameCha
 HLE_FORCE("_ZN2nn4chat20DisableVirtualCameraEPNS0_17VirtualCameraTypeE", "GameChat virtual camera disabled", Result, h_chat_VcamOff, void *cam) { (void)cam; return RES_OK; }
 HLE_FORCE("_ZN2nn4chat43SetVirtualCameraContainPhotographedContentsEPNS0_17VirtualCameraTypeEb", "GameChat virtual camera flag: kept nowhere", void, h_chat_VcamPhoto, void *cam, unsigned on) { (void)cam; (void)on; }
 // The virtual camera's window: a Switch 2 game that initializes GameChat's virtual camera passes this handle straight to NVN window creation (Star Fox main+0xba540a0: 0 sends its
-// window thread into vi::CreateLayer and onto the main display). Return the host's off-screen native window, whose NVN windows drop their frames and do not pace the game (dm_native_window_offscreen, hle_nvn.c)
+// window thread into vi::CreateLayer and onto the main display). Return the host's off-screen native window, whose NVN windows drop their frames and do not pace the game (dm_native_window_offscreen, hle_nvn.c).
+// Also shared by vi::CreateRecordingLayer (dm/gfx/hle_vi.c) so recording-layer presents stay off-screen.
 static char g_vcam_native;
+void *dm_native_window_offscreen_handle(void) { return &g_vcam_native; }
 int dm_native_window_offscreen(const void *native) { return native == &g_vcam_native; }
 HLE_FORCE("_ZN2nn4chat34GetVirtualCameraNativeWindowHandleEPKNS0_17VirtualCameraTypeE", "GameChat virtual camera window: an off-screen one (nobody receives it)", uint64_t, h_chat_VcamWindow,
           const void *cam) {

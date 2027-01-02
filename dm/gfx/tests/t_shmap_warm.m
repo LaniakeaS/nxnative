@@ -9,9 +9,7 @@ static void test_clock_freeze(int reason, int on) {
         else { g_freeze_mask &= ~(1u << reason); g_freeze_off[reason]++; }
     }
 }
-#define guest_clock_freeze_for test_clock_freeze
 #include "../nvn/nvn_mtl.m"
-#undef guest_clock_freeze_for
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -57,6 +55,8 @@ static NSData * _Nonnull gzip_utf8(NSString *text) {
 }
 
 int main(void) { @autoreleasepool {
+    static const nvn_pso_sys_ops pso_sys = { .clock_freeze_fn = test_clock_freeze };
+    nvn_pso_set_sys_ops(&pso_sys);
     char tmpl[] = "/tmp/t_shmap_warm.XXXXXX";
     if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 2; }
     NSString *dir = @(tmpl);
@@ -653,6 +653,41 @@ int main(void) { @autoreleasepool {
         msl_image_reset();
         EXPECT_EQ("msl_image_reset closes sibling image slots", 1, atomic_load(&g_msl_slots[2].img) == NULL);
         g_sib_libs = nil; g_shlib = nil;
+
+        // The same two libraries inside an app whose name has letters outside ASCII (#3644's app has a Korean name). programs.tsv gets the path as dm/mac/launcher.c writes it: the
+        // UTF-8 bytes realpath() reads back from the file system, each letter in the form the folder was made with, in one piece or in parts (e and its accent).
+        NSString *korean = @"\uC0BC\uAD6D\uC9C0" "8 REMAKE.app", *accent = @"Pok\u00E9mon.app";
+        NSArray<NSString *> *apps = @[@"Three Kingdoms 8 REMAKE.app", korean, korean.decomposedStringWithCanonicalMapping, accent, accent.decomposedStringWithCanonicalMapping];
+        for (NSUInteger i = 0; i < apps.count; i++) {
+            // One folder per name: APFS takes both forms of a name for the same file
+            NSString *top = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"app%lu", (unsigned long)i]];
+            char made[PATH_MAX], app[PATH_MAX];
+            snprintf(made, sizeof made, "%s/%s", top.UTF8String, apps[i].UTF8String);
+            if (mkdir(top.UTF8String, 0755) || mkdir(made, 0755) || !realpath(made, app)) { perror(made); return 2; }
+            NSString *app1 = [@(app) stringByAppendingPathComponent:@"sib1"], *app2 = [@(app) stringByAppendingPathComponent:@"sib2"];
+            if (![NSFileManager.defaultManager copyItemAtPath:sib1 toPath:app1 error:nil] || ![NSFileManager.defaultManager copyItemAtPath:sib2 toPath:app2 error:nil]) { printf("cannot copy the siblings into %s\n", app); return 2; }
+            // Keys of this round's own, as the shader table keeps those of the rounds before
+            NSString *k1 = [NSString stringWithFormat:@"eeee%012lu", (unsigned long)i], *k2 = [NSString stringWithFormat:@"ffff%012lu", (unsigned long)i];
+            put(app1, @"shader_map.tsv", [NSString stringWithFormat:@"v0\trdb\tpixel\t%@\tsibling-only\n", k1]);
+            put(app2, @"shader_map.tsv", [NSString stringWithFormat:@"v0\trdb\tcompute\t%@\tsibling-img\n", k2]);
+            FILE *tsv = fopen(ptsv.UTF8String, "w");
+            if (!tsv) { perror("programs.tsv"); return 2; }
+            fprintf(tsv, "%d\tDM_MSL_DIR=%s/none\tDM_NVN_SHMAP=%s/sib1/shader_map.tsv\n", dup_idx, app, app);   // a library that is not there: skipped with a line in the log
+            fprintf(tsv, "%d\tDM_MSL_DIR=%s/sib1\tDM_NVN_SHMAP=%s/sib1/shader_map.tsv\n", sib1_idx, app, app);
+            fprintf(tsv, "%d\tDM_MSL_DIR=%s/sib2\tDM_NVN_SHMAP=%s/sib2/shader_map.tsv\n", sib2_idx, app, app);
+            fclose(tsv);
+            setenv("DM_PROGRAMS", ptsv.UTF8String, 1);
+            dm_programs_each(shmap_add_sibling_cb, NULL);
+            unsetenv("DM_PROGRAMS");
+
+            char what[256];
+            snprintf(what, sizeof what, "%s (%zu bytes): sibling libraries found", apps[i].UTF8String, strlen(apps[i].UTF8String));
+            EXPECT_EQ(what, 2, (long long)g_sib_libs.count);
+            EXPECT_EQ("  its folder library holds the first sibling's shader", 1, msl_lib_index(k1) == 1 && msl_data([msl_dir_at(1) stringByAppendingPathComponent:@"cccc000000000003_b.json"]) != nil);
+            EXPECT_EQ("  its .img library holds the second sibling's shader", 1, msl_lib_index(k2) == 2 && msl_data([msl_dir_at(2) stringByAppendingPathComponent:@"dddd000000000004_b.json"]) != nil);
+            msl_image_reset();
+            g_sib_libs = nil; g_shlib = nil;
+        }
     }
 
     // Two-generation (hot / warm) pipeline cache rotation (#4223): policy parsing, warm promotion,
@@ -870,6 +905,24 @@ int main(void) { @autoreleasepool {
         sarg->rf.b[1] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 1, .aid = 2, .n = 4};
         EXPECT_EQ("shader_arg_len with ae == nil computes 8 * (max_aid + 1)", 48, (long long)shader_arg_len(sarg));
         EXPECT_EQ("shader_arg_len caches into arg_len with ae still nil", 1, sarg->ae == nil && sarg->arg_len == 48);
+
+        // Compact ub_fix metadata: skips fixw <= 64, preserves full 64 KiB (16384 words) in 256 B blocks, and clamps oversized fixw.
+        NvShader *suf = [[NvShader alloc] initCompact];
+        suf->rf.b = calloc(4, sizeof(nvn_rbind));
+        suf->rf.b_cap = 4;
+        suf->rf.nb = 4;
+        suf->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .fixw = 64};
+        suf->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 1, .fixw = 65};
+        suf->rf.b[2] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 2, .fixw = 16384};
+        suf->rf.b[3] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 3, .fixw = 20000};
+        ub_fix_init_sh(suf);
+        EXPECT_EQ("ub_fix_init_sh stores 3 entries above 256 B", 3, (long long)suf->ub_fix_n);
+        EXPECT_EQ("ub_fix_init_sh packs fixw=65 as 1x256B block", 1,
+                  suf->ub_fix_reg[0] == 1 && suf->ub_fix_short256[0] == 1 && suf->ub_fix_words[0] == 65);
+        EXPECT_EQ("ub_fix_init_sh packs 64 KiB (fixw=16384) as 255x256B blocks", 1,
+                  suf->ub_fix_reg[1] == 2 && suf->ub_fix_short256[1] == 255 && suf->ub_fix_words[1] == 16384);
+        EXPECT_EQ("ub_fix_init_sh clamps fixw > 16384 to 64 KiB", 1,
+                  suf->ub_fix_reg[2] == 3 && suf->ub_fix_short256[2] == 255 && suf->ub_fix_words[2] == 16384);
     }
 
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];

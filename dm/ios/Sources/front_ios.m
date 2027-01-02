@@ -19,6 +19,7 @@
 #include "ios_audio_session.h"
 #include "session_events.h"
 #import "front_hdr_apple.h"
+#import "front_text_apple.h"
 #include "hle.h"
 #include "dm.h"
 #include "haptics_apple.h"
@@ -213,13 +214,14 @@ static void launcher_done(void) { [g_root startGame]; }
         dm_lan_discovery_start();   // A prompt still on screen does not hold the game or clear the player's choice.
     }
     dm_cloud_saves_env();   // DM_SAVE_SYNC from the launcher's Cloud saves pick, before the game's first save mount reads it (CloudSaves.m, save_sync.h)
-    if (!getenv("DM_USER")) {   // saved account.user applies on DM_LAUNCHER=0 / multi-program launches too
+    const char *user = getenv("DM_USER");
+    if (!user || !*user) {   // saved account.user applies on DM_LAUNCHER=0 / multi-program launches too
         NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"account.user"];
         unsigned mask = dm_account_users_reload();
         int slot = saved ? dm_account_parse_user_env(saved.UTF8String) : -1;
         if (slot > 0 && (mask & (1u << slot))) {
             char num[4]; snprintf(num, sizeof num, "%d", slot + 1);
-            setenv("DM_USER", num, 0);
+            setenv("DM_USER", num, 1);
         }
     }
     front_hud_env();   // apply the Play selection before the device check and game view (GitHub issue #840)
@@ -725,7 +727,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     if (!g_layer) return -1;
     __block int r = 0; __block NSString *text = nil;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
-    NSString *t = title && *title ? @(title) : @"", *m = [NSString stringWithFormat:@"%s%s%s", sub ? sub : "", sub && *sub && guide && *guide ? "\n" : "", guide ? guide : ""];
+    NSString *t = title && *title ? @(title) : @"", *m = front_text_lines(sub, guide);
     NSString *init = initial ? @(initial) : @"", *ph = guide ? @(guide) : @"";
     NSUInteger min_len = min_chars > 0 ? (NSUInteger)min_chars : 0;
     if (min_len > 1) m = [m stringByAppendingFormat:@"%sAt least %lu characters are needed here.", m.length ? "\n" : "", (unsigned long)min_len];   // why OK is disabled

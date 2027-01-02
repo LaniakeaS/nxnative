@@ -2,8 +2,12 @@
 import hashlib
 import importlib.util
 from io import BytesIO
+import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -112,6 +116,85 @@ class NativeDefaults(unittest.TestCase):
             self.assertEqual(nsp.packed_romfs(REPO, root, title, trinity_overlay=producer), packed)
             producer.assert_called_once()
 
+    def test_trinity_overlay_cache_invalidates_when_split_modules_change(self):
+        title = 0x0100A3D008C5C000
+        tracked = nsp.python_tool_files(REPO, 'dm/gfx/tools/trinity_steps.py', ('dm/gfx/tools', 'dm/tools'))
+        rels = {p.relative_to(REPO).as_posix() for p in tracked}
+        self.assertTrue({'dm/gfx/tools/trinity_steps.py', 'dm/gfx/tools/split/formats.py',
+                         'dm/gfx/tools/split/compression.py', 'dm/tools/romfs.py'} <= rels)
+        self.assertNotIn('dm/gfx/tools/shader_split.py', rels)
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            fake_repo = root / 'repo'
+            for path in [*tracked, REPO / 'dm/gfx/tools/shader_split.py']:
+                dst = fake_repo / path.relative_to(REPO)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, dst)
+            src = root / 'source'
+            for name, data in (('arc/data.trpfd', b'original'), ('arc/data.trpfs', b'archive')):
+                p = src / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+            romfs_image.pack(src, root / 'RomFS.img')
+
+            gen = [0]
+            def make_overlay(_source, overlay):
+                gen[0] += 1
+                tag = f'v{gen[0]}'.encode()
+                for name, data in ((nsp.TRINITY_DESCRIPTOR, b'desc-' + tag), (nsp.TRINITY_SCRIPT, b'script-' + tag)):
+                    p = overlay / name
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(data)
+
+            packed = nsp.packed_romfs(fake_repo, root, title, trinity_overlay=make_overlay)
+            self.assertEqual((gen[0], (packed / nsp.TRINITY_SCRIPT).read_bytes()), (1, b'script-v1'))
+            self.assertEqual(nsp.packed_romfs(fake_repo, root, title, trinity_overlay=make_overlay), packed)
+            self.assertEqual(gen[0], 1)
+
+            # Unrelated shader_split.py compatibility shim does not invalidate trinity_steps's overlay.
+            shim = fake_repo / 'dm/gfx/tools/shader_split.py'
+            shim.write_bytes(shim.read_bytes() + b'\n# shim change\n')
+            self.assertEqual(nsp.packed_romfs(fake_repo, root, title, trinity_overlay=make_overlay), packed)
+            self.assertEqual(gen[0], 1)
+
+            # Editing either extracted decoder module or romfs.py invalidates and regenerates the overlay.
+            for expected, rel in enumerate(('dm/gfx/tools/split/formats.py',
+                                            'dm/gfx/tools/split/compression.py',
+                                            'dm/tools/romfs.py'), 2):
+                with self.subTest(rel=rel):
+                    mod = fake_repo / rel
+                    mod.write_bytes(mod.read_bytes() + b'\n# decoder change\n')
+                    packed = nsp.packed_romfs(fake_repo, root, title, trinity_overlay=make_overlay)
+                    self.assertEqual(gen[0], expected)
+                    self.assertEqual((packed / nsp.TRINITY_SCRIPT).read_bytes(), f'script-v{expected}'.encode())
+
+    def test_python_tool_files_follows_packages_and_relative_imports(self):
+        with tempfile.TemporaryDirectory() as t:
+            repo = Path(t)
+            files = {
+                'tools/entry.py': 'from pkg.sub import a\nfrom pkg import b\n',
+                'tools/pkg/__init__.py': '',
+                'tools/pkg/sub.py': 'a = 1\n',
+                'tools/pkg/b.py': 'from . import c\nfrom .nested import d\n',
+                'tools/pkg/c.py': 'c = 1\n',
+                'tools/pkg/nested/__init__.py': '',
+                'tools/pkg/nested/d.py': 'from .. import e\n',
+                'tools/pkg/e.py': 'e = 1\n',
+                'tools/pkg/unused.py': 'unused = 1\n',
+            }
+            for rel, body in files.items():
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body)
+            found = {p.relative_to(repo).as_posix() for p in nsp.python_tool_files(repo, 'tools/entry.py', ('tools',))}
+            self.assertEqual(found, set(files) - {'tools/pkg/unused.py'})
+
+    def test_trinity_steps_cli_runs_without_dm_game(self):
+        env = {k: v for k, v in os.environ.items() if k != 'DM_GAME'}
+        res = subprocess.run([sys.executable, REPO / 'dm/gfx/tools/trinity_steps.py', '--help'],
+                             env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
     def test_pack_redengine_command_line_from_the_root(self):
         for shader_cache, native in ((True, None), (True, b'-native'), (False, None)):
             with self.subTest(shader_cache=shader_cache, native=native), tempfile.TemporaryDirectory() as t:
@@ -158,6 +241,74 @@ class NativeDefaults(unittest.TestCase):
             source = nsp.rfs.source(existing)
             self.assertEqual(nsp.packed_romfs(REPO, existing, title), source)
             self.assertEqual((source / path).read_bytes(), b'<Application/>')
+
+    def test_optional_defaults_follow_matched_profile_dir(self):
+        title = 0x01004B10157F2000
+        path = 'app_config/boot_config.xml'
+        profile = nsp.gamemod.load('01005CA01580E000')
+        bid = profile.builds()['v65536']['main']
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, 'app_config/region_asia.txt', b'ASIA')
+            main = root / 'ExeFS/main'
+            main.parent.mkdir()
+            main.write_bytes(b'NSO0' + bytes(0x3c) + bytes.fromhex(bid))
+            alias = nsp.same_build(root, title, {'extracted': True, 'updates': [(65536, root)]}, None, REPO, {})
+            self.assertEqual(alias[0].id, profile.id)
+            source = nsp.rfs.source(root)
+            self.assertEqual(nsp.packed_romfs(REPO, root, title), source)
+            packed = nsp.packed_romfs(REPO, root, title, profile_dir=alias[0].dir)
+            self.assertEqual((packed / path).read_bytes(), profile.table('romfs_defaults/' + path).read_bytes())
+            self.assertEqual((packed / 'app_config/region_asia.txt').read_bytes(), b'ASIA')
+            self.assertFalse((source / path).exists())
+
+            # Different update of the same aliased title (e.g., --package v0) still inherits game-bound defaults.
+            other_build = root / 'other-build'
+            make_image(other_build, 'app_config/region_asia.txt', b'ASIA')
+            (other_build / 'ExeFS').mkdir()
+            (other_build / 'ExeFS/main').write_bytes(b'NSO0' + bytes(0x4c))
+            packed_other = nsp.packed_romfs(REPO, other_build, title, profile_dir=alias[0].dir)
+            self.assertEqual((packed_other / path).read_bytes(), profile.table('romfs_defaults/' + path).read_bytes())
+
+            own = root / 'dm/games' / f'{title:016X}' / 'romfs_defaults' / path
+            own.parent.mkdir(parents=True)
+            own.write_bytes(b'<Application/>')
+            self.assertEqual((nsp.packed_romfs(root, root, title, profile_dir=alias[0].dir) / path).read_bytes(), own.read_bytes())
+
+            existing = root / 'custom'
+            make_image(existing, path, b'<Application custom="1"/>')
+            self.assertEqual(nsp.packed_romfs(REPO, existing, title, profile_dir=alias[0].dir), nsp.rfs.source(existing))
+
+    def test_table_defaults_follow_matched_profile_dir(self):
+        title = 0x0100E0A01DD2FFFF
+        profile = nsp.gamemod.load('0100E0A01DD20000')
+        path = 'Config/BGE.ini'
+        config = b'RefreshRate_Switch = 30\r\nPresentationInterval_Switch = 2\r\n'
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, path, config)
+            source = nsp.rfs.source(root)
+            self.assertEqual(nsp.packed_romfs(REPO, root, title), source)
+            packed = nsp.packed_romfs(REPO, root, title, profile_dir=profile.dir)
+            self.assertEqual((packed / path).read_bytes(), b'RefreshRate_Switch = 60\r\nPresentationInterval_Switch = 1\r\n')
+            self.assertEqual((source / path).read_bytes(), config)
+
+            # An edition's own *_defaults.tsv takes precedence over the matched profile's table, regardless of adapter order.
+            own_dir = root / 'dm/games' / f'{title:016X}'
+            own_dir.mkdir(parents=True)
+            (own_dir / 'ini_defaults.tsv').write_text(f'{path}\nRefreshRate_Switch\t30\t120\n')
+            other_profile = root / 'other_profile'
+            other_profile.mkdir()
+            (other_profile / 'feral_defaults.tsv').write_text('Software\\X\tFPS\t60\n')
+            packed_own = nsp.packed_romfs(root, root, title, profile_dir=other_profile)
+            self.assertEqual((packed_own / path).read_bytes(), b'RefreshRate_Switch = 120\r\nPresentationInterval_Switch = 2\r\n')
+
+            # Unrecognized values still fail closed to the stock image.
+            mismatch = root / 'mismatch'
+            make_image(mismatch, path, b'RefreshRate_Switch = 45\r\nPresentationInterval_Switch = 2\r\n')
+            with mock.patch.object(nsp, 'say') as say:
+                self.assertEqual(nsp.packed_romfs(REPO, mismatch, title, profile_dir=profile.dir), nsp.rfs.source(mismatch))
+            self.assertIn('Using the original game image', say.call_args.args[0])
 
     def test_pack_game_defaults_without_touching_original(self):
         with tempfile.TemporaryDirectory() as t:
